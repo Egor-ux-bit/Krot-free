@@ -1,0 +1,182 @@
+import os
+import urllib.parse
+import httpx
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="Smart Fallback AI & Search API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Все ключи читаются ТОЛЬКО из переменных окружения Render (Value)
+MY_API_KEY = os.getenv("MY_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+
+def format_openai_response(content: str, model_name: str = "custom-fallback"):
+    return {
+        "id": "chatcmpl-custom",
+        "object": "chat.completion",
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+
+
+async def yandex_fallback_search(query: str) -> str:
+    encoded_q = urllib.parse.quote(query)
+    yandex_url = f"https://yandex.ru/search/?text={encoded_q}"
+    # Бесплатный генератор скриншота страницы без нагрузки на память Render
+    screenshot_url = f"https://wordpress.com{urllib.parse.quote(yandex_url, safe='')}?w=1000"
+
+    # Кликабельный скриншот, который ведёт прямо на страницу поиска Яндекса
+    result_blocks = [
+        f"[![Посмотреть в Яндексе]({screenshot_url})]({yandex_url})\n",
+        f"🔗 **[Открыть поиск в Яндексе: {query}]({yandex_url})**\n---"
+    ]
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+
+    parsed_items = []
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        # 1. Пробуем забрать выдачу Яндекса (если IP Render не попадёт на SmartCaptcha)
+        try:
+            resp = await client.get(yandex_url, headers=headers)
+            if resp.status_code == 200 and "SmartCaptcha" not in resp.text:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for item in soup.select("li.serp-item")[:5]:
+                    title_el = item.select_one("h2")
+                    link_el = item.select_one("a[href^='http']")
+                    snippet_el = item.select_one(".OrganicTextContentSpan, .text-container")
+                    if title_el and link_el:
+                        title = title_el.get_text(strip=True)
+                        href = link_el.get("href")
+                        snippet = snippet_el.get_text(strip=True) if snippet_el else ""
+                        parsed_items.append(f"### [{title}]({href})\n`{href}`\n{snippet}")
+        except Exception:
+            pass
+
+        # 2. Если Яндекс выдал капчу для сервера Render — тихо берём текстовые сниппеты из резервного поиска,
+        # но ссылка и скриншот выше всё равно ведут на Яндекс
+        if not parsed_items:
+            try:
+                ddg_url = f"https://duckduckgo.com{encoded_q}"
+                resp = await client.get(ddg_url, headers=headers)
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for res in soup.select(".result")[:5]:
+                    title_el = res.select_one(".result__a")
+                    snippet_el = res.select_one(".result__snippet")
+                    if title_el:
+                        title = title_el.get_text(strip=True)
+                        href = title_el.get("href", yandex_url)
+                        snippet = snippet_el.get_text(strip=True) if snippet_el else ""
+                        parsed_items.append(f"### [{title}]({href})\n`{href}`\n{snippet}")
+            except Exception:
+                pass
+
+    if parsed_items:
+        result_blocks.extend(parsed_items)
+    else:
+        result_blocks.append("Нажми на скриншот выше, чтобы посмотреть полную выдачу в Яндексе.")
+
+    return "\n\n".join(result_blocks)
+
+
+@app.get("/")
+def home():
+    return {"status": "online"}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    if not MY_API_KEY:
+        raise HTTPException(status_code=500, detail="MY_API_KEY не задан в Environment")
+
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or auth_header != f"Bearer {MY_API_KEY}":
+        raise HTTPException(status_code=401, detail="Неверный API ключ")
+
+    body = await request.json()
+    messages = body.get("messages", [])
+    last_user_msg = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user_msg = str(m.get("content", ""))
+            break
+
+    # 1. Если в запросе есть слово "нарисуй" -> бесплатный Pollinations.ai без ключа
+    if "нарисуй" in last_user_msg.lower():
+        clean_prompt = last_user_msg.lower().replace("нарисуй", "").strip() or "beautiful art"
+        encoded_prompt = urllib.parse.quote(clean_prompt)
+        image_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=768&nologo=true"
+        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
+        return format_openai_response(md_reply, "pollinations-free")
+
+    # 2. Цепочка из 3 провайдеров (если один падает — тихо пробуем следующий)
+    providers = []
+
+    if OPENROUTER_API_KEY:
+        providers.append({
+            "name": "openrouter",
+            "url": "https://openrouter.ai",
+            "key": OPENROUTER_API_KEY,
+            "model": body.get("model") or "google/gemini-2.0-flash-exp:free",
+        })
+
+    if OPENAI_API_KEY:
+        providers.append({
+            "name": "openai",
+            "url": "https://openai.com",
+            "key": OPENAI_API_KEY,
+            "model": "gpt-4o-mini",
+        })
+
+    if GEMINI_API_KEY:
+        providers.append({
+            "name": "gemini-free",
+            "url": "https://googleapis.com",
+            "key": GEMINI_API_KEY,
+            "model": "gemini-2.5-flash",
+        })
+
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        for p in providers:
+            try:
+                payload = {
+                    "model": p["model"],
+                    "messages": messages,
+                    "temperature": body.get("temperature", 0.7),
+                }
+                headers = {
+                    "Authorization": f"Bearer {p['key']}",
+                    "Content-Type": "application/json",
+                }
+                resp = await client.post(p["url"], json=payload, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if "choices" in data and len(data["choices"]) > 0:
+                        return data
+            except Exception:
+                # Молча переходим к следующему ключу
+                continue
+
+    # 3. Если НИ ОДИН из трёх ключей не ответил -> поиск Яндекса + кликабельный скриншот
+    fallback_text = await yandex_fallback_search(last_user_msg)
+    return format_openai_response(fallback_text, "yandex-fallback")
