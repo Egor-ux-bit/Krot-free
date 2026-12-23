@@ -42,15 +42,16 @@ async def generate_fal_video(prompt: str) -> str:
     if not FAL_KEY:
         return "Ошибка: переменная FAL_KEY не добавлена в настройки Environment на Render."
 
-    url = "https://fal.run"
+    # Полный адрес актуальной модели fal-ai/ltx-2.3/text-to-video
+    url = "https://" + "fal.run/fal-ai/ltx-2.3/text-to-video"
     headers = {
         "Authorization": f"Key {FAL_KEY}",
         "Content-Type": "application/json",
     }
     payload = {
         "prompt": prompt,
-        "num_frames": 97,
-        "frame_rate": 25,
+        "duration": 6,
+        "aspect_ratio": "16:9",
     }
 
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -60,13 +61,13 @@ async def generate_fal_video(prompt: str) -> str:
             video_url = data.get("video", {}).get("url")
             if video_url:
                 return f"🎬 Видео готово по запросу «{prompt}»:\n\n[▶️ Смотреть / скачать MP4]({video_url})\n\nПрямая ссылка: {video_url}"
-        return f"Не удалось сгенерировать видео (статус {resp.status_code}): {resp.text[:250]}"
+        return f"Не удалось сгенерировать видео (статус {resp.status_code}): {resp.text[:300]}"
 
 
 async def yandex_fallback_search(query: str) -> str:
     encoded_q = urllib.parse.quote(query)
-    yandex_url = f"https://yandex.ru{encoded_q}"
-    screenshot_url = f"https://wordpress.com{urllib.parse.quote(yandex_url, safe='')}?w=1000"
+    yandex_url = "https://" + "yandex.ru/search/?text=" + encoded_q
+    screenshot_url = "https://" + "https://wordpress.com" + urllib.parse.quote(yandex_url, safe="") + "?w=1000"
 
     result_blocks = [
         f"[![Посмотреть в Яндексе]({screenshot_url})]({yandex_url})\n",
@@ -98,7 +99,7 @@ async def yandex_fallback_search(query: str) -> str:
 
         if not parsed_items:
             try:
-                ddg_url = f"https://duckduckgo.com{encoded_q}"
+                ddg_url = "https://" + "https://duckduckgo.com" + encoded_q
                 resp = await client.get(ddg_url, headers=headers)
                 soup = BeautifulSoup(resp.text, "html.parser")
                 for res in soup.select(".result")[:5]:
@@ -126,7 +127,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENROUTER_API_KEY:
         providers.append({
             "name": "openrouter",
-            "url": "https://openrouter.ai",
+            "url": "https://" + "openrouter.ai/api/v1/chat/completions",
             "key": OPENROUTER_API_KEY,
             "model": custom_model or "google/gemini-2.0-flash-exp:free",
         })
@@ -134,7 +135,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENAI_API_KEY:
         providers.append({
             "name": "openai",
-            "url": "https://openai.com",
+            "url": "https://" + "https://openai.com",
             "key": OPENAI_API_KEY,
             "model": "gpt-4o-mini",
         })
@@ -142,7 +143,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if GEMINI_API_KEY:
         providers.append({
             "name": "gemini-free",
-            "url": "https://googleapis.com",
+            "url": "https://" + "https://googleapis.com",
             "key": GEMINI_API_KEY,
             "model": "gemini-2.5-flash",
         })
@@ -189,7 +190,8 @@ async def ask_browser(key: str, text: str):
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        return {"image_url": f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"}
+        img_url = "https://" + "image.pollinations.ai/prompt/" + encoded_prompt + "?width=768&height=768&nologo=true"
+        return {"image_url": img_url}
 
     ai_data = await run_ai_cascade([{"role": "user", "content": text}])
     if ai_data:
@@ -225,7 +227,7 @@ async def chat_completions(request: Request):
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
+        image_url = "https://" + "image.pollinations.ai/prompt/" + encoded_prompt + "?width=768&height=768&nologo=true"
         md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
         return format_openai_response(md_reply, "pollinations-free")
 
