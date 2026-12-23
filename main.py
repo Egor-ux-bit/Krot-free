@@ -5,7 +5,7 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Smart Fallback AI & Search API")
+app = FastAPI(title="Smart Fallback AI, Video & Search API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,6 +20,7 @@ MY_API_KEY = os.getenv("MY_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+FAL_KEY = os.getenv("FAL_KEY")
 
 
 def format_openai_response(content: str, model_name: str = "custom-fallback"):
@@ -37,16 +38,39 @@ def format_openai_response(content: str, model_name: str = "custom-fallback"):
     }
 
 
+async def generate_fal_video(prompt: str) -> str:
+    if not FAL_KEY:
+        return "Ошибка: переменная `FAL_KEY` не добавлена в настройки Environment на Render."
+
+    url = "https://fal.run"
+    headers = {
+        "Authorization": f"Key {FAL_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "prompt": prompt,
+        "num_frames": 97,
+        "frame_rate": 25,
+    }
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(url, json=payload, headers=headers)
+        if resp.status_code == 200:
+            data = resp.json()
+            video_url = data.get("video", {}).get("url")
+            if video_url:
+                return f"🎬 Видео готово по запросу «{prompt}»:\n\n[▶️ Смотреть / скачать MP4]({video_url})"
+        return f"Не удалось сгенерировать видео (статус {resp.status_code}): {resp.text[:200]}"
+
+
 async def yandex_fallback_search(query: str) -> str:
     encoded_q = urllib.parse.quote(query)
-    yandex_url = f"https://yandex.ru/search/?text={encoded_q}"
-    # Бесплатный генератор скриншота страницы без нагрузки на память Render
+    yandex_url = f"https://yandex.ru{encoded_q}"
     screenshot_url = f"https://wordpress.com{urllib.parse.quote(yandex_url, safe='')}?w=1000"
 
-    # Кликабельный скриншот, который ведёт прямо на страницу поиска Яндекса
     result_blocks = [
         f"[![Посмотреть в Яндексе]({screenshot_url})]({yandex_url})\n",
-        f"🔗 **[Открыть поиск в Яндексе: {query}]({yandex_url})**\n---"
+        f"🔗 **[Открыть поиск в Яндексе: {query}]({yandex_url})**\n---",
     ]
 
     headers = {
@@ -56,7 +80,6 @@ async def yandex_fallback_search(query: str) -> str:
 
     parsed_items = []
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        # 1. Пробуем забрать выдачу Яндекса (если IP Render не попадёт на SmartCaptcha)
         try:
             resp = await client.get(yandex_url, headers=headers)
             if resp.status_code == 200 and "SmartCaptcha" not in resp.text:
@@ -73,8 +96,6 @@ async def yandex_fallback_search(query: str) -> str:
         except Exception:
             pass
 
-        # 2. Если Яндекс выдал капчу для сервера Render — тихо берём текстовые сниппеты из резервного поиска,
-        # но ссылка и скриншот выше всё равно ведут на Яндекс
         if not parsed_items:
             try:
                 ddg_url = f"https://duckduckgo.com{encoded_q}"
@@ -121,15 +142,23 @@ async def chat_completions(request: Request):
             last_user_msg = str(m.get("content", ""))
             break
 
-    # 1. Если в запросе есть слово "нарисуй" -> бесплатный Pollinations.ai без ключа
-    if "нарисуй" in last_user_msg.lower():
-        clean_prompt = last_user_msg.lower().replace("нарисуй", "").strip() or "beautiful art"
+    lower_msg = last_user_msg.lower()
+
+    # 1. Генерация видео через Fal.ai по слову "видео"
+    if "видео" in lower_msg:
+        clean_prompt = lower_msg.replace("видео", "").strip() or "A sleek modern car driving fast along a scenic coastal highway at sunset, cinematic tracking shot, 4k"
+        video_reply = await generate_fal_video(clean_prompt)
+        return format_openai_response(video_reply, "fal-ltx-video")
+
+    # 2. Генерация картинки через бесплатный Pollinations.ai по слову "нарисуй"
+    if "нарисуй" in lower_msg:
+        clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=768&nologo=true"
+        image_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
         md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
         return format_openai_response(md_reply, "pollinations-free")
 
-    # 2. Цепочка из 3 провайдеров (если один падает — тихо пробуем следующий)
+    # 3. Цепочка из 3 провайдеров (если один падает — тихо пробуем следующий)
     providers = []
 
     if OPENROUTER_API_KEY:
@@ -174,9 +203,8 @@ async def chat_completions(request: Request):
                     if "choices" in data and len(data["choices"]) > 0:
                         return data
             except Exception:
-                # Молча переходим к следующему ключу
                 continue
 
-    # 3. Если НИ ОДИН из трёх ключей не ответил -> поиск Яндекса + кликабельный скриншот
+    # 4. Если НИ ОДИН из трёх ключей не ответил -> поиск Яндекса + кликабельный скриншот
     fallback_text = await yandex_fallback_search(last_user_msg)
     return format_openai_response(fallback_text, "yandex-fallback")
