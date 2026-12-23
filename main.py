@@ -1,10 +1,11 @@
 import os
+import asyncio
 import urllib.parse
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse
 
 app = FastAPI(title="Smart Fallback AI, Video & Search API")
 
@@ -22,6 +23,7 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY")
+JSON2VIDEO_API_KEY = os.getenv("JSON2VIDEO_API_KEY")
 
 PROTO = "https" + "://"
 
@@ -47,50 +49,82 @@ def format_openai_response(content: str, model_name: str = "custom-fallback"):
     }
 
 
-async def fetch_pollinations_video_bytes(prompt: str):
-    if not POLLINATIONS_API_KEY:
-        return None, "Ошибка: переменная POLLINATIONS_API_KEY не добавлена в Environment на Render."
-
+def get_pollinations_image_url(prompt: str, seed: int = 1) -> str:
     encoded = urllib.parse.quote(prompt)
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
-    domain = "gen.pollinations.ai"
+    base = make_url("image.pollinations.ai", "prompt", encoded)
+    url = f"{base}?width=1280&height=720&nologo=true&seed={seed}"
+    if POLLINATIONS_API_KEY:
+        url += f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}"
+    return url
+
+
+async def generate_json2video_mp4(prompt: str):
+    if not JSON2VIDEO_API_KEY:
+        return None, "Ошибка: переменная JSON2VIDEO_API_KEY не добавлена в Environment на Render."
+
+    # Создаём 3 динамических кадра по промпту для плавного видеоролика (9 секунд)
+    img1 = get_pollinations_image_url(f"{prompt}, wide cinematic shot, establishing view", seed=101)
+    img2 = get_pollinations_image_url(f"{prompt}, dynamic tracking action shot, motion blur", seed=202)
+    img3 = get_pollinations_image_url(f"{prompt}, dramatic close up angle, golden hour lighting", seed=303)
+
+    movie_payload = {
+        "resolution": "hd",
+        "quality": "high",
+        "scenes": [
+            {
+                "duration": 3,
+                "elements": [
+                    {"type": "image", "src": img1, "zoom": 10}
+                ],
+            },
+            {
+                "duration": 3,
+                "elements": [
+                    {"type": "image", "src": img2, "zoom": -10}
+                ],
+            },
+            {
+                "duration": 3,
+                "elements": [
+                    {"type": "image", "src": img3, "zoom": 10}
+                ],
+            },
+        ],
+    }
+
+    api_url = make_url("https://json2video.com", "v2", "movies")
+    headers = {
+        "x-api-key": JSON2VIDEO_API_KEY,
+        "Content-Type": "application/json",
+    }
 
     try:
-        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-            # 1. Получаем список всех видеомоделей и фильтруем только доступные за Quest-баланс
-            quest_models = []
-            try:
-                models_url = make_url(domain, "video", "models")
-                models_resp = await client.get(models_url, headers=headers)
-                if models_resp.status_code == 200:
-                    models_data = models_resp.json()
-                    items = models_data if isinstance(models_data, list) else models_data.get("data", [])
-                    for m in items:
-                        if isinstance(m, dict) and m.get("id"):
-                            if m.get("paid_only") is True or m.get("tier") == "paid":
-                                continue
-                            quest_models.append(m["id"])
-            except Exception:
-                pass
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            # 1. Запускаем рендер видео
+            create_resp = await client.post(api_url, json=movie_payload, headers=headers)
+            if create_resp.status_code not in (200, 201):
+                return None, f"Ошибка запуска JSON2Video (статус {create_resp.status_code}): {create_resp.text[:250]}"
 
-            if not quest_models:
-                quest_models = ["wan", "ltx-video", "mochi", "cogvideox"]
+            project_id = create_resp.json().get("project")
+            if not project_id:
+                return None, f"Не получен ID проекта JSON2Video: {create_resp.text[:250]}"
 
-            last_err = "Нет доступных моделей для Quest-баланса"
-            # 2. Перебираем модели, пока одна не сгенерирует видео за Quest $0.50
-            for model_id in quest_models:
-                video_url = make_url(domain, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
-                resp = await client.get(video_url, headers=headers)
-                if resp.status_code == 200 and len(resp.content) > 1000:
-                    return resp.content, None
-                last_err = f"Модель {model_id} (статус {resp.status_code}): {resp.text[:200]}"
-                if resp.status_code == 402:
-                    continue
-                break
+            # 2. Ждём готовности MP4 (обычно 10-25 секунд)
+            status_url = f"{api_url}?project={project_id}"
+            for _ in range(35):
+                await asyncio.sleep(2.5)
+                check_resp = await client.get(status_url, headers=headers)
+                if check_resp.status_code == 200:
+                    movie_info = check_resp.json().get("movie", {})
+                    status = movie_info.get("status")
+                    if status == "done" and movie_info.get("url"):
+                        return movie_info["url"], None
+                    if status == "error":
+                        return None, f"Ошибка рендера JSON2Video: {movie_info.get('message', 'unknown error')}"
 
-            return None, last_err
+            return None, "Таймаут ожидания рендера JSON2Video. Попробуй обновить страницу."
     except Exception as e:
-        return None, f"Сбой запроса видео: {str(e)}"
+        return None, f"Сбой запроса JSON2Video: {str(e)}"
 
 
 async def yandex_fallback_search(query: str) -> str:
@@ -214,42 +248,13 @@ async def ask_browser(key: str, text: str):
 
     if "видео" in lower_msg:
         clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving fast along a highway"
-        video_bytes, err = await fetch_pollinations_video_bytes(clean_prompt)
-        if video_bytes:
-            return Response(content=video_bytes, media_type="video/mp4")
+        video_url, err = await generate_json2video_mp4(clean_prompt)
+        if video_url:
+            # Сразу перенаправляем браузер на готовый MP4-файл, чтобы открылся плеер!
+            return RedirectResponse(url=video_url)
         return {"error": err}
 
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
-        encoded_prompt = urllib.parse.quote(clean_prompt)
-        img_url = make_url("image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
-        return {"image_url": img_url}
+        return {"image_url": get_pollinations_image_url(clean_prompt, seed=42)}
 
-    ai_data = await run_ai_cascade([{"role": "user", "content": text}])
-    if ai_data:
-        return {"result": ai_data["choices"][0]["message"]["content"]}
-
-    return {"result": await yandex_fallback_search(text)}
-
-
-@app.post("/v1/chat/completions")
-async def chat_completions(request: Request):
-    if not MY_API_KEY:
-        raise HTTPException(status_code=500, detail="MY_API_KEY не задан в Environment")
-
-    auth_header = request.headers.get("Authorization")
-    if not auth_header or auth_header != f"Bearer {MY_API_KEY}":
-        raise HTTPException(status_code=401, detail="Неверный API ключ")
-
-    body = await request.json()
-    messages = body.get("messages", [])
-    last_user_msg = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            last_user_msg = str(m.get("content", ""))
-            break
-
-    lower_msg = last_user_msg.lower()
-
-    if "видео" in lower_msg:
-        clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving fast along a highway"
