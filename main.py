@@ -26,8 +26,9 @@ PROTO = "https" + "://"
 
 
 def make_url(domain: str, *paths: str) -> str:
+    clean_domain = domain.replace("https://", "").replace("http://", "").strip("/")
     clean_paths = "/".join(str(p).strip("/") for p in paths if p)
-    return f"{PROTO}{domain}/{clean_paths}" if clean_paths else f"{PROTO}{domain}"
+    return f"{PROTO}{clean_domain}/{clean_paths}" if clean_paths else f"{PROTO}{clean_domain}"
 
 
 def format_openai_response(content: str, model_name: str = "custom-fallback"):
@@ -235,7 +236,7 @@ async def chat_completions(request: Request):
     lower_msg = last_user_msg.lower()
 
     if "видео" in lower_msg:
-        clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving along a highway"
+        clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving fast along a highway"
         encoded_p = urllib.parse.quote(f"видео {clean_prompt}")
         host = str(request.base_url).rstrip("/")
         direct_mp4_link = f"{host}/ask?key={MY_API_KEY}&text={encoded_p}"
@@ -248,5 +249,3 @@ async def chat_completions(request: Request):
         md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
         return format_openai_response(md_reply, "pollinations-free")
 
-    ai_data = await run_ai_cascade(messages, body.get("model"))
-    if ai_data:
