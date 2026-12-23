@@ -40,7 +40,7 @@ def format_openai_response(content: str, model_name: str = "custom-fallback"):
 
 async def generate_fal_video(prompt: str) -> str:
     if not FAL_KEY:
-        return "Ошибка: переменная `FAL_KEY` не добавлена в настройки Environment на Render."
+        return "Ошибка: переменная FAL_KEY не добавлена в настройки Environment на Render."
 
     url = "https://fal.run"
     headers = {
@@ -59,8 +59,8 @@ async def generate_fal_video(prompt: str) -> str:
             data = resp.json()
             video_url = data.get("video", {}).get("url")
             if video_url:
-                return f"🎬 Видео готово по запросу «{prompt}»:\n\n[▶️ Смотреть / скачать MP4]({video_url})"
-        return f"Не удалось сгенерировать видео (статус {resp.status_code}): {resp.text[:200]}"
+                return f"🎬 Видео готово по запросу «{prompt}»:\n\n[▶️ Смотреть / скачать MP4]({video_url})\n\nПрямая ссылка: {video_url}"
+        return f"Не удалось сгенерировать видео (статус {resp.status_code}): {resp.text[:250]}"
 
 
 async def yandex_fallback_search(query: str) -> str:
@@ -120,45 +120,7 @@ async def yandex_fallback_search(query: str) -> str:
     return "\n\n".join(result_blocks)
 
 
-@app.get("/")
-def home():
-    return {"status": "online"}
-
-
-@app.post("/v1/chat/completions")
-async def chat_completions(request: Request):
-    if not MY_API_KEY:
-        raise HTTPException(status_code=500, detail="MY_API_KEY не задан в Environment")
-
-    auth_header = request.headers.get("Authorization")
-    if not auth_header or auth_header != f"Bearer {MY_API_KEY}":
-        raise HTTPException(status_code=401, detail="Неверный API ключ")
-
-    body = await request.json()
-    messages = body.get("messages", [])
-    last_user_msg = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            last_user_msg = str(m.get("content", ""))
-            break
-
-    lower_msg = last_user_msg.lower()
-
-    # 1. Генерация видео через Fal.ai по слову "видео"
-    if "видео" in lower_msg:
-        clean_prompt = lower_msg.replace("видео", "").strip() or "A sleek modern car driving fast along a scenic coastal highway at sunset, cinematic tracking shot, 4k"
-        video_reply = await generate_fal_video(clean_prompt)
-        return format_openai_response(video_reply, "fal-ltx-video")
-
-    # 2. Генерация картинки через бесплатный Pollinations.ai по слову "нарисуй"
-    if "нарисуй" in lower_msg:
-        clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
-        encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
-        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
-        return format_openai_response(md_reply, "pollinations-free")
-
-    # 3. Цепочка из 3 провайдеров (если один падает — тихо пробуем следующий)
+async def run_ai_cascade(messages: list, custom_model: str = None):
     providers = []
 
     if OPENROUTER_API_KEY:
@@ -166,7 +128,7 @@ async def chat_completions(request: Request):
             "name": "openrouter",
             "url": "https://openrouter.ai",
             "key": OPENROUTER_API_KEY,
-            "model": body.get("model") or "google/gemini-2.0-flash-exp:free",
+            "model": custom_model or "google/gemini-2.0-flash-exp:free",
         })
 
     if OPENAI_API_KEY:
@@ -191,7 +153,7 @@ async def chat_completions(request: Request):
                 payload = {
                     "model": p["model"],
                     "messages": messages,
-                    "temperature": body.get("temperature", 0.7),
+                    "temperature": 0.7,
                 }
                 headers = {
                     "Authorization": f"Bearer {p['key']}",
@@ -205,6 +167,71 @@ async def chat_completions(request: Request):
             except Exception:
                 continue
 
-    # 4. Если НИ ОДИН из трёх ключей не ответил -> поиск Яндекса + кликабельный скриншот
+    return None
+
+
+@app.get("/")
+def home():
+    return {"status": "online"}
+
+
+@app.get("/ask")
+async def ask_browser(key: str, text: str):
+    if not MY_API_KEY or key != MY_API_KEY:
+        raise HTTPException(status_code=401, detail="Неверный API ключ")
+
+    lower_msg = text.lower()
+
+    if "видео" in lower_msg:
+        clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving along a highway"
+        return {"result": await generate_fal_video(clean_prompt)}
+
+    if "нарисуй" in lower_msg:
+        clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
+        encoded_prompt = urllib.parse.quote(clean_prompt)
+        return {"image_url": f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"}
+
+    ai_data = await run_ai_cascade([{"role": "user", "content": text}])
+    if ai_data:
+        return {"result": ai_data["choices"][0]["message"]["content"]}
+
+    return {"result": await yandex_fallback_search(text)}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    if not MY_API_KEY:
+        raise HTTPException(status_code=500, detail="MY_API_KEY не задан в Environment")
+
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or auth_header != f"Bearer {MY_API_KEY}":
+        raise HTTPException(status_code=401, detail="Неверный API ключ")
+
+    body = await request.json()
+    messages = body.get("messages", [])
+    last_user_msg = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user_msg = str(m.get("content", ""))
+            break
+
+    lower_msg = last_user_msg.lower()
+
+    if "видео" in lower_msg:
+        clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving along a highway"
+        video_reply = await generate_fal_video(clean_prompt)
+        return format_openai_response(video_reply, "fal-ltx-video")
+
+    if "нарисуй" in lower_msg:
+        clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
+        encoded_prompt = urllib.parse.quote(clean_prompt)
+        image_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
+        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
+        return format_openai_response(md_reply, "pollinations-free")
+
+    ai_data = await run_ai_cascade(messages, body.get("model"))
+    if ai_data:
+        return ai_data
+
     fallback_text = await yandex_fallback_search(last_user_msg)
     return format_openai_response(fallback_text, "yandex-fallback")
