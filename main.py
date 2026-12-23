@@ -24,6 +24,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY")
 
 
+def build_url(*parts) -> str:
+    return "/".join(str(p).strip("/") for p in parts)
+
+
 def format_openai_response(content: str, model_name: str = "custom-fallback"):
     return {
         "id": "chatcmpl-custom",
@@ -45,32 +49,37 @@ async def fetch_pollinations_video_bytes(prompt: str):
 
     encoded = urllib.parse.quote(prompt)
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
+    base_gen = build_url("https:/", "gen.pollinations.ai")
 
-    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-        # 1. Узнаём актуальную доступную видеомодель из списка Pollinations
-        model_id = "bytedance/seedance-2.6"
-        try:
-            models_resp = await client.get("https://pollinations.ai", headers=headers)
-            if models_resp.status_code == 200:
-                models_data = models_resp.json()
-                items = models_data if isinstance(models_data, list) else models_data.get("data", [])
-                if items and isinstance(items[0], dict) and items[0].get("id"):
-                    model_id = items[0]["id"]
-        except Exception:
-            pass
+    try:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+            # 1. Проверяем актуальную доступную видеомодель из списка
+            model_id = "bytedance/seedance-2.6"
+            try:
+                models_url = build_url(base_gen, "video", "models")
+                models_resp = await client.get(models_url, headers=headers)
+                if models_resp.status_code == 200:
+                    models_data = models_resp.json()
+                    items = models_data if isinstance(models_data, list) else models_data.get("data", [])
+                    if items and isinstance(items[0], dict) and items[0].get("id"):
+                        model_id = items[0]["id"]
+            except Exception:
+                pass
 
-        # 2. Генерируем само видео
-        video_url = f"https://pollinations.ai{encoded}?model={urllib.parse.quote(model_id)}"
-        resp = await client.get(video_url, headers=headers)
-        if resp.status_code == 200 and len(resp.content) > 1000:
-            return resp.content, None
-        return None, f"Ошибка генерации (статус {resp.status_code}): {resp.text[:300]}"
+            # 2. Генерируем само видео
+            video_url = build_url(base_gen, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
+            resp = await client.get(video_url, headers=headers)
+            if resp.status_code == 200 and len(resp.content) > 1000:
+                return resp.content, None
+            return None, f"Ошибка Pollinations (статус {resp.status_code}): {resp.text[:300]}"
+    except Exception as e:
+        return None, f"Сбой запроса видео: {str(e)}"
 
 
 async def yandex_fallback_search(query: str) -> str:
     encoded_q = urllib.parse.quote(query)
-    yandex_url = f"https://yandex.ru{encoded_q}"
-    screenshot_url = f"https://wordpress.com{urllib.parse.quote(yandex_url, safe='')}?w=1000"
+    yandex_url = build_url("https:/", "yandex.ru", f"search/?text={encoded_q}")
+    screenshot_url = build_url("https:/", "https://wordpress.com", "mshots", "v1", urllib.parse.quote(yandex_url, safe="")) + "?w=1000"
 
     result_blocks = [
         f"[![Посмотреть в Яндексе]({screenshot_url})]({yandex_url})\n",
@@ -102,7 +111,7 @@ async def yandex_fallback_search(query: str) -> str:
 
         if not parsed_items:
             try:
-                ddg_url = f"https://duckduckgo.com{encoded_q}"
+                ddg_url = build_url("https:/", "https://duckduckgo.com", f"html/?q={encoded_q}")
                 resp = await client.get(ddg_url, headers=headers)
                 soup = BeautifulSoup(resp.text, "html.parser")
                 for res in soup.select(".result")[:5]:
@@ -130,7 +139,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENROUTER_API_KEY:
         providers.append({
             "name": "openrouter",
-            "url": "https://openrouter.ai",
+            "url": build_url("https:/", "openrouter.ai", "api", "v1", "chat", "completions"),
             "key": OPENROUTER_API_KEY,
             "model": custom_model or "google/gemini-2.0-flash-exp:free",
         })
@@ -138,7 +147,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENAI_API_KEY:
         providers.append({
             "name": "openai",
-            "url": "https://openai.com",
+            "url": build_url("https:/", "https://openai.com", "v1", "chat", "completions"),
             "key": OPENAI_API_KEY,
             "model": "gpt-4o-mini",
         })
@@ -146,7 +155,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if GEMINI_API_KEY:
         providers.append({
             "name": "gemini-free",
-            "url": "https://googleapis.com",
+            "url": build_url("https:/", "https://googleapis.com", "v1beta", "openai", "chat", "completions"),
             "key": GEMINI_API_KEY,
             "model": "gemini-2.5-flash",
         })
@@ -190,14 +199,13 @@ async def ask_browser(key: str, text: str):
         clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving fast along a highway"
         video_bytes, err = await fetch_pollinations_video_bytes(clean_prompt)
         if video_bytes:
-            # Отдаём готовый MP4-файл прямо в браузер!
             return Response(content=video_bytes, media_type="video/mp4")
         return {"error": err}
 
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        img_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
+        img_url = build_url("https:/", "image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
         return {"image_url": img_url}
 
     ai_data = await run_ai_cascade([{"role": "user", "content": text}])
@@ -229,20 +237,11 @@ async def chat_completions(request: Request):
     if "видео" in lower_msg:
         clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving along a highway"
         encoded_p = urllib.parse.quote(f"видео {clean_prompt}")
-        # Возвращаем прямую ссылку на твой же сервер, которая при открытии отдаст MP4
-        direct_mp4_link = f"https://onrender.com{MY_API_KEY}&text={encoded_p}"
+        host = str(request.base_url).rstrip("/")
+        direct_mp4_link = f"{host}/ask?key={MY_API_KEY}&text={encoded_p}"
         return format_openai_response(f"🎬 [Открыть / скачать MP4 видео]({direct_mp4_link})", "pollinations-video")
 
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = f"https://pollinations.ai{encoded_prompt}?width=768&height=768&nologo=true"
-        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
-        return format_openai_response(md_reply, "pollinations-free")
-
-    ai_data = await run_ai_cascade(messages, body.get("model"))
-    if ai_data:
-        return ai_data
-
-    fallback_text = await yandex_fallback_search(last_user_msg)
-    return format_openai_response(fallback_text, "yandex-fallback")
+        image_url = build_url("https:/", "image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
