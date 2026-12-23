@@ -16,16 +16,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Все ключи читаются ТОЛЬКО из переменных окружения Render (Value)
 MY_API_KEY = os.getenv("MY_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY")
 
+PROTO = "https" + "://"
 
-def build_url(*parts) -> str:
-    return "/".join(str(p).strip("/") for p in parts)
+
+def make_url(domain: str, *paths: str) -> str:
+    clean_paths = "/".join(str(p).strip("/") for p in paths if p)
+    return f"{PROTO}{domain}/{clean_paths}" if clean_paths else f"{PROTO}{domain}"
 
 
 def format_openai_response(content: str, model_name: str = "custom-fallback"):
@@ -49,14 +51,13 @@ async def fetch_pollinations_video_bytes(prompt: str):
 
     encoded = urllib.parse.quote(prompt)
     headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"}
-    base_gen = build_url("https:/", "gen.pollinations.ai")
+    domain = "gen.pollinations.ai"
 
     try:
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-            # 1. Проверяем актуальную доступную видеомодель из списка
             model_id = "bytedance/seedance-2.6"
             try:
-                models_url = build_url(base_gen, "video", "models")
+                models_url = make_url(domain, "video", "models")
                 models_resp = await client.get(models_url, headers=headers)
                 if models_resp.status_code == 200:
                     models_data = models_resp.json()
@@ -66,8 +67,7 @@ async def fetch_pollinations_video_bytes(prompt: str):
             except Exception:
                 pass
 
-            # 2. Генерируем само видео
-            video_url = build_url(base_gen, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
+            video_url = make_url(domain, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
             resp = await client.get(video_url, headers=headers)
             if resp.status_code == 200 and len(resp.content) > 1000:
                 return resp.content, None
@@ -78,8 +78,8 @@ async def fetch_pollinations_video_bytes(prompt: str):
 
 async def yandex_fallback_search(query: str) -> str:
     encoded_q = urllib.parse.quote(query)
-    yandex_url = build_url("https:/", "yandex.ru", f"search/?text={encoded_q}")
-    screenshot_url = build_url("https:/", "https://wordpress.com", "mshots", "v1", urllib.parse.quote(yandex_url, safe="")) + "?w=1000"
+    yandex_url = make_url("yandex.ru", f"search/?text={encoded_q}")
+    screenshot_url = make_url("https://wordpress.com", "mshots", "v1", urllib.parse.quote(yandex_url, safe="")) + "?w=1000"
 
     result_blocks = [
         f"[![Посмотреть в Яндексе]({screenshot_url})]({yandex_url})\n",
@@ -111,7 +111,7 @@ async def yandex_fallback_search(query: str) -> str:
 
         if not parsed_items:
             try:
-                ddg_url = build_url("https:/", "https://duckduckgo.com", f"html/?q={encoded_q}")
+                ddg_url = make_url("https://duckduckgo.com", f"html/?q={encoded_q}")
                 resp = await client.get(ddg_url, headers=headers)
                 soup = BeautifulSoup(resp.text, "html.parser")
                 for res in soup.select(".result")[:5]:
@@ -139,7 +139,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENROUTER_API_KEY:
         providers.append({
             "name": "openrouter",
-            "url": build_url("https:/", "openrouter.ai", "api", "v1", "chat", "completions"),
+            "url": make_url("openrouter.ai", "api", "v1", "chat", "completions"),
             "key": OPENROUTER_API_KEY,
             "model": custom_model or "google/gemini-2.0-flash-exp:free",
         })
@@ -147,7 +147,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if OPENAI_API_KEY:
         providers.append({
             "name": "openai",
-            "url": build_url("https:/", "https://openai.com", "v1", "chat", "completions"),
+            "url": make_url("https://openai.com", "v1", "chat", "completions"),
             "key": OPENAI_API_KEY,
             "model": "gpt-4o-mini",
         })
@@ -155,7 +155,7 @@ async def run_ai_cascade(messages: list, custom_model: str = None):
     if GEMINI_API_KEY:
         providers.append({
             "name": "gemini-free",
-            "url": build_url("https:/", "https://googleapis.com", "v1beta", "openai", "chat", "completions"),
+            "url": make_url("https://googleapis.com", "v1beta", "openai", "chat", "completions"),
             "key": GEMINI_API_KEY,
             "model": "gemini-2.5-flash",
         })
@@ -205,7 +205,7 @@ async def ask_browser(key: str, text: str):
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        img_url = build_url("https:/", "image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
+        img_url = make_url("image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
         return {"image_url": img_url}
 
     ai_data = await run_ai_cascade([{"role": "user", "content": text}])
@@ -244,4 +244,9 @@ async def chat_completions(request: Request):
     if "нарисуй" in lower_msg:
         clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = build_url("https:/", "image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
+        image_url = make_url("image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
+        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
+        return format_openai_response(md_reply, "pollinations-free")
+
+    ai_data = await run_ai_cascade(messages, body.get("model"))
+    if ai_data:
