@@ -16,6 +16,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Все ключи читаются ТОЛЬКО из переменных окружения Render (Value)
 MY_API_KEY = os.getenv("MY_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -56,23 +57,38 @@ async def fetch_pollinations_video_bytes(prompt: str):
 
     try:
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-            model_id = "bytedance/seedance-2.6"
+            # 1. Получаем список всех видеомоделей и фильтруем только доступные за Quest-баланс
+            quest_models = []
             try:
                 models_url = make_url(domain, "video", "models")
                 models_resp = await client.get(models_url, headers=headers)
                 if models_resp.status_code == 200:
                     models_data = models_resp.json()
                     items = models_data if isinstance(models_data, list) else models_data.get("data", [])
-                    if items and isinstance(items[0], dict) and items[0].get("id"):
-                        model_id = items[0]["id"]
+                    for m in items:
+                        if isinstance(m, dict) and m.get("id"):
+                            if m.get("paid_only") is True or m.get("tier") == "paid":
+                                continue
+                            quest_models.append(m["id"])
             except Exception:
                 pass
 
-            video_url = make_url(domain, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
-            resp = await client.get(video_url, headers=headers)
-            if resp.status_code == 200 and len(resp.content) > 1000:
-                return resp.content, None
-            return None, f"Ошибка Pollinations (статус {resp.status_code}): {resp.text[:300]}"
+            if not quest_models:
+                quest_models = ["wan", "ltx-video", "mochi", "cogvideox"]
+
+            last_err = "Нет доступных моделей для Quest-баланса"
+            # 2. Перебираем модели, пока одна не сгенерирует видео за Quest $0.50
+            for model_id in quest_models:
+                video_url = make_url(domain, "video", encoded) + f"?model={urllib.parse.quote(model_id)}"
+                resp = await client.get(video_url, headers=headers)
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    return resp.content, None
+                last_err = f"Модель {model_id} (статус {resp.status_code}): {resp.text[:200]}"
+                if resp.status_code == 402:
+                    continue
+                break
+
+            return None, last_err
     except Exception as e:
         return None, f"Сбой запроса видео: {str(e)}"
 
@@ -237,15 +253,3 @@ async def chat_completions(request: Request):
 
     if "видео" in lower_msg:
         clean_prompt = lower_msg.replace("видео", "").strip() or "A futuristic car driving fast along a highway"
-        encoded_p = urllib.parse.quote(f"видео {clean_prompt}")
-        host = str(request.base_url).rstrip("/")
-        direct_mp4_link = f"{host}/ask?key={MY_API_KEY}&text={encoded_p}"
-        return format_openai_response(f"🎬 [Открыть / скачать MP4 видео]({direct_mp4_link})", "pollinations-video")
-
-    if "нарисуй" in lower_msg:
-        clean_prompt = lower_msg.replace("нарисуй", "").strip() or "beautiful art"
-        encoded_prompt = urllib.parse.quote(clean_prompt)
-        image_url = make_url("image.pollinations.ai", "prompt", encoded_prompt) + "?width=768&height=768&nologo=true"
-        md_reply = f"Вот твоё изображение по запросу «{clean_prompt}»:\n\n![{clean_prompt}]({image_url})"
-        return format_openai_response(md_reply, "pollinations-free")
-
